@@ -192,4 +192,4 @@ Restart the Vite development server after changing the environment variable.
 
 Each team member should work within their assigned module and coordinate API contracts before integrating components.
 
-The `docs/` directory contains the API contract and integration documentation shared between the frontend, backend and RAG modules.
+The `docs/` directory contains the API contract and integration documentation shared between the frontend, backend and RAG modules.y
