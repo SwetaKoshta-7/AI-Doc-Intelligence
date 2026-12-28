@@ -1,18 +1,23 @@
-"""Registration and login (Module 2B-2a).
+"""Registration, login, session lookup and logout (Modules 2B-2a and 2B-2b).
 
 The functions take `settings` and `now` as parameters instead of reading globals, so
 session expiry is testable without sleeping.
 
-Each function performs ALL of its database changes and then ONE commit:
+Each write function performs ALL of its database changes and then ONE commit:
 
 register_user
     insert user -> flush -> delete the presented old session -> insert new session -> COMMIT
 authenticate_user
     (verify password, read-only) -> update user -> purge expired sessions
     -> delete the presented old session -> insert new session -> COMMIT
+revoke_session
+    delete exactly the presented session -> COMMIT
 
 On any failure the transaction is rolled back, so nothing is half-applied. The caller
-sets cookies only after these functions return, i.e. after the commit succeeded.
+sets or clears cookies only after these functions return, i.e. after the commit succeeded.
+
+get_session_user is strictly READ-ONLY: it never writes, never deletes expired rows,
+never updates last_seen_at and never extends the absolute session expiry.
 """
 
 import logging
@@ -228,3 +233,53 @@ def authenticate_user(
 
     logger.info("User logged in: id=%s", user.id)
     return user, issued
+
+
+# ---------------------------------------------------------------- session lookup
+
+
+def get_session_user(db: Session, token: str | None, now: datetime) -> User | None:
+    """Return the user who owns a live session for this raw cookie token, else None.
+
+    "Live" means: a session row with sha256(token) exists, its absolute expiry is still
+    in the future (expires_at > now) and the user is active. A deleted user cannot match
+    because the foreign key cascades the deletion to their sessions.
+
+    STRICTLY READ-ONLY: no insert, update or delete, no last_seen_at update, no expiry
+    extension. Expired rows are left for login to purge. Every failure returns None, so
+    the caller cannot (and must not) tell the reasons apart.
+    """
+    token_hash = _old_token_hash(token)  # None for a missing, empty or over-long cookie
+    if token_hash is None:
+        return None
+    return db.scalar(
+        select(User)
+        .join(AuthSession, AuthSession.user_id == User.id)
+        .where(
+            AuthSession.token_hash == token_hash,
+            AuthSession.expires_at > now,
+            User.is_active.is_(True),
+        )
+    )
+
+
+# ---------------------------------------------------------------- logout
+
+
+def revoke_session(db: Session, token: str | None) -> None:
+    """Delete exactly the session named by this raw cookie token, then COMMIT.
+
+    Idempotent: a missing, empty, over-long, unknown or already-revoked token changes
+    nothing and raises nothing. Other sessions (of the same or another user) are never
+    touched. Nothing is logged from the token. On a database failure the transaction is
+    rolled back and the error propagates, so the caller must NOT clear the cookies.
+    """
+    token_hash = _old_token_hash(token)
+    if token_hash is None:
+        return  # nothing usable was presented: no database work at all
+    try:
+        _revoke_by_hash(db, token_hash)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
